@@ -5,6 +5,9 @@ from dataclasses import dataclass
 
 from app.core.config import settings
 
+# Avoid blocking the storyboard endpoint if the Gemini API stalls (network, key, or quota).
+GEMINI_CALL_TIMEOUT_SEC = 22.0
+
 
 @dataclass(frozen=True)
 class PromptEnhancementInput:
@@ -100,8 +103,11 @@ class GeminiService:
 
         for attempt in range(2):
             try:
-                return await asyncio.to_thread(_call_sync)
-            except Exception:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_call_sync),
+                    timeout=GEMINI_CALL_TIMEOUT_SEC,
+                )
+            except (asyncio.TimeoutError, Exception):
                 if attempt == 1:
                     return payload.base_prompt
                 await asyncio.sleep(0.6)

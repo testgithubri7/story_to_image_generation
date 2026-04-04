@@ -3,6 +3,22 @@
 import { useMemo, useState } from "react";
 import { SceneResult } from "@/types/storyboard";
 
+/** Same-origin proxy avoids broken <img> when remote hosts use strict CORP / hotlink rules. */
+function displayImageSrc(raw: string): string {
+  if (!raw || raw.startsWith("data:") || raw.startsWith("/")) {
+    return raw;
+  }
+  try {
+    const u = new URL(raw);
+    if (u.hostname === "image.pollinations.ai") {
+      return `/api/proxy-image?url=${encodeURIComponent(u.toString())}`;
+    }
+  } catch {
+    /* ignore */
+  }
+  return raw;
+}
+
 export function StoryboardGrid({
   scenes,
   showPrompts,
@@ -29,7 +45,7 @@ export function StoryboardGrid({
 
       <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
         {scenes.map((scene) => {
-          const imageSrc = scene.image_url;
+          const imageSrc = displayImageSrc(scene.image_url);
 
           return (
             <article
@@ -51,7 +67,6 @@ export function StoryboardGrid({
                     src={imageSrc}
                     alt={`Scene ${scene.scene_id}`}
                     loading="lazy"
-                    referrerPolicy="no-referrer"
                     onLoad={() =>
                       setLoaded((prev) => ({
                         ...prev,

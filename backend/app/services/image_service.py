@@ -1,22 +1,39 @@
 from __future__ import annotations
 
-"""
-Stable Diffusion image generation wrapper.
-
-Keeps a simple API (`generate_image`, `generate_images`) while delegating to the
-robust async implementation with retries and provider fallbacks.
-"""
+import asyncio
+from typing import List
 
 from app.services.image_generation_service import ImageGenerationService
 
-_service = ImageGenerationService()
 
+class ImageService:
+    def __init__(self):
+        self.image_generation_service = ImageGenerationService()
 
-async def generate_image(prompt: str) -> str:
-    return await _service.generate_image(prompt)
+    def generate_images(self, prompts: List[str]) -> List[str]:
+        """
+        Sync wrapper around async image generation.
+        This prevents FastAPI route from hanging.
+        """
 
+        print("\n🖼️ IMAGE SERVICE STARTED")
+        print("PROMPTS:", prompts)
 
-async def generate_images(prompts: list[str]) -> list[str]:
-    return await _service.generate_images_parallel(prompts)
+        try:
+            # 🔥 Run async function inside sync context
+            images = asyncio.run(
+                self.image_generation_service.generate_images_parallel(prompts)
+            )
 
-    
+            print("✅ IMAGES GENERATED:", images)
+
+            return images
+
+        except Exception as e:
+            print("❌ IMAGE SERVICE ERROR:", str(e))
+
+            # fallback images if something fails
+            return [
+                "https://picsum.photos/1024/768"
+                for _ in prompts
+            ]

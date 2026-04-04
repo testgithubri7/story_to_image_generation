@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-import hashlib
-from typing import Literal, List
+from typing import List, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.config import settings
 from app.services.scene_segmentation_service import SceneSegmentationService
 from app.services.cinematic_prompt_service import CinematicPromptService
-from app.services.image_service import generate_images
+from app.services.image_generation_service import ImageGenerationService
 from app.services.gemini_service import GeminiService, PromptEnhancementInput
 
-router = APIRouter(tags=["storyboard"])
+router = APIRouter(prefix="/storyboards", tags=["storyboard"])
 
 segmentation_service = SceneSegmentationService()
 prompt_service = CinematicPromptService()
 gemini_service = GeminiService()
+image_generation_service = ImageGenerationService()
 
 
 # ===================== REQUEST =====================
@@ -37,7 +38,7 @@ class StoryboardRequest(BaseModel):
         return normalized
 
 
-# ===================== RESPONSE =====================
+# ===================== RESPONSE (matches frontend types) =====================
 class SceneResponse(BaseModel):
     scene_id: int
     text: str
@@ -50,87 +51,56 @@ class StoryboardEnvelopeResponse(BaseModel):
 
 
 # ===================== API =====================
-@router.post("/generate-storyboard", response_model=StoryboardEnvelopeResponse)
+@router.post("/generate", response_model=StoryboardEnvelopeResponse)
 async def generate_storyboard(payload: StoryboardRequest) -> StoryboardEnvelopeResponse:
     try:
-        # 1️⃣ Scene segmentation
-        scenes = segmentation_service.segment(payload.text, min_scenes=3)
+        segmented = segmentation_service.segment(payload.text, min_scenes=3)
+        if not segmented:
+            raise ValueError("Could not split story into scenes; add a bit more narrative detail.")
 
-        if not scenes:
-            raise HTTPException(status_code=422, detail="Unable to process input.")
+        max_scenes = max(1, settings.max_scenes)
+        segmented = segmented[:max_scenes]
 
-        # Ensure at least 3 scenes for storyboard flow.
-        if len(scenes) < 3:
-            base_text = payload.text
-            scenes = [
-                type(scenes[0])(scene_id=1, text=f"{base_text}, beginning scene, wide shot"),
-                type(scenes[0])(scene_id=2, text=f"{base_text}, middle scene, emotional close-up"),
-                type(scenes[0])(scene_id=3, text=f"{base_text}, final scene, cinematic ending, celebration"),
-            ]
-
-        # 2️⃣ Prompt generation (OUTSIDE IF ✅)
-        prompts = prompt_service.generate_prompts_for_scenes(
-            scenes=[scene.text for scene in scenes],
-            style_preset=payload.style_preset,
-            global_style=payload.global_style,
+        scene_texts = [s.text for s in segmented]
+        base_prompts = prompt_service.generate_prompts_for_scenes(
+            scene_texts,
+            payload.style_preset,
+            payload.global_style,
         )
 
-        # 3️⃣ Gemini enhancement
-        enhanced_prompts = await gemini_service.enhance_prompts_parallel(
-            [
-                PromptEnhancementInput(
-                    base_prompt=prompt,
-                    style_preset=payload.style_preset,
-                    global_style=payload.global_style,
-                    scene_text=scene.text,
-                )
-                for scene, prompt in zip(scenes, prompts)
-            ]
-        )
-
-        # 4️⃣ Image generation with explicit scene context to avoid generic outputs.
-        image_prompts = [
-            f"{prompt}. Scene context: {scene.text}. Keep visual composition faithful to this exact scene."
-            for scene, prompt in zip(scenes, enhanced_prompts)
-        ]
-        image_urls = await generate_images(image_prompts)
-
-        # If provider returns duplicate fallback images, retry with extra anti-abstract constraints.
-        hashes = [
-            hashlib.sha256(url.encode("utf-8")).hexdigest() if url.startswith("data:image") else ""
-            for url in image_urls
-        ]
-        non_empty_hashes = [h for h in hashes if h]
-        if non_empty_hashes and len(set(non_empty_hashes)) < len(non_empty_hashes):
-            retry_prompts = [
-                f"Scene {scene.scene_id}: {scene.text}. {prompt}. "
-                "Single clear human subject, realistic environment details, no abstract patterns, no stripes."
-                for scene, prompt in zip(scenes, enhanced_prompts)
-            ]
-            retry_urls = await generate_images(retry_prompts)
-            image_urls = [new if new else old for old, new in zip(image_urls, retry_urls)]
-
-        # 5️⃣ Build response
-        response: List[SceneResponse] = []
-
-        for scene, prompt, image_url in zip(scenes, enhanced_prompts, image_urls):
-            response.append(
-                SceneResponse(
-                    scene_id=scene.scene_id,
-                    text=scene.text,
-                    prompt=prompt,
-                    image_url=image_url,
-                )
+        enhancement_inputs = [
+            PromptEnhancementInput(
+                base_prompt=base,
+                style_preset=payload.style_preset,
+                global_style=payload.global_style,
+                scene_text=scene_text,
             )
+            for base, scene_text in zip(base_prompts, scene_texts)
+        ]
+        # Bounded concurrency + per-call timeout in GeminiService avoids hanging forever.
+        final_prompts = await gemini_service.enhance_prompts_parallel(
+            enhancement_inputs, max_parallel=2
+        )
 
-        return StoryboardEnvelopeResponse(storyboard=response)
+        image_urls = await image_generation_service.generate_images_parallel(final_prompts)
 
-    except HTTPException:
-        raise
+        storyboard = [
+            SceneResponse(
+                scene_id=seg.scene_id,
+                text=seg.text,
+                prompt=prompt,
+                image_url=url,
+            )
+            for seg, prompt, url in zip(segmented, final_prompts, image_urls)
+        ]
+
+        return StoryboardEnvelopeResponse(storyboard=storyboard)
+
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to generate storyboard: {exc}",
+            detail=f"Storyboard generation failed: {exc}",
         ) from exc
-
-        
